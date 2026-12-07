@@ -708,7 +708,28 @@ export const useAppStore = create<AppState>((set, get) => ({
     finally { if (get().deletingNodes === deletingNodes) set({ deletingNodes: [] }) }
   },
 
-  selectEntity: (kind, entityId = null) => { if (get().activeView === kind && get().selectedEntityId === entityId) return; runGuarded(() => set({ activeView: kind, selectedEntityId: entityId })) },
+  selectEntity: (kind, entityId = null) => {
+    if (kind === 'chapter-checklist') {
+      const data = get().data
+      const checklist = data?.entities.find(entity => entity.kind === kind && entity.id === entityId)
+      const chapterId = checklist?.content.chapterId
+      if (typeof chapterId !== 'string' || !data?.nodes.some(node => node.id === chapterId && node.kind === 'chapter')) {
+        get().setError('找不到这份检查清单所属的章节。')
+        return
+      }
+      const session = captureProjectSession()
+      runGuarded(async () => {
+        if (!isCurrentProjectSession(session)) return
+        await get().selectNode(chapterId)
+        if (isCurrentProjectSession(session) && get().activeView === 'manuscript' && get().document?.node.id === chapterId) {
+          set({ selectedEntityId: entityId, inspectorTab: 'chapter', inspectorOpen: true, inspectorRequested: true })
+        }
+      })
+      return
+    }
+    if (get().activeView === kind && get().selectedEntityId === entityId) return
+    runGuarded(() => set({ activeView: kind, selectedEntityId: entityId }))
+  },
 
   saveEntity: async (input) => {
     const session = captureProjectSession()

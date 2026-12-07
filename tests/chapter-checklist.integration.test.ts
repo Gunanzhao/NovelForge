@@ -39,6 +39,17 @@ describe('chapter checklist store integration', () => {
     useAppStore.setState({ projectPath: 'project', data: project, document: null, error: null })
   })
 
+  it('opens a checklist through its owning chapter and requests the chapter panel', async () => {
+    const chapter = { ...volume, id: 'chapter', kind: 'chapter' as const, parentId: volume.id }
+    const checklist = { ...template, id: 'list', kind: 'chapter-checklist' as const, content: { chapterId: chapter.id } }
+    useAppStore.setState({ data: { ...project, nodes: [volume, chapter], entities: [checklist] },
+      document: { node: chapter, content: '正文' }, activeView: 'dashboard', inspectorOpen: false })
+    useAppStore.getState().selectEntity('chapter-checklist', checklist.id)
+    await vi.waitFor(() => expect(useAppStore.getState()).toMatchObject({
+      activeView: 'manuscript', selectedEntityId: checklist.id, inspectorOpen: true, inspectorRequested: true, inspectorTab: 'chapter',
+    }))
+  })
+
   it('copies the project template after a chapter is created', async () => {
     const chapter: NodeRecord = {
       ...volume, id: 'chapter', kind: 'chapter', parentId: volume.id, title: '第一章', filePath: 'manuscript/chapter.md',

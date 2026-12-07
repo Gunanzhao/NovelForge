@@ -24,6 +24,19 @@ it('selects the saved entity and reuses its ID on subsequent saves', async () =>
   expect(api.upsertEntity.mock.calls.map(call => call[0].id)).toEqual([id, id])
   expect(useAppStore.getState().data?.entities).toHaveLength(1)
 })
+it('keeps checklist item IDs, labels and completion when only the name changes', async () => {
+  const items = [{ id: 'proof', label: '校对正文', completed: true }]
+  const checklist = { id: 'list', kind: 'chapter-checklist' as const, title: '第一章清单',
+    content: { chapterId: 'chapter', workflowStatus: 'draft', items }, tags: [], filePath: 'list.md', createdAt: '', updatedAt: '' }
+  useAppStore.setState({ data: { ...project, entities: [checklist] }, selectedEntityId: checklist.id })
+  render(<EntityView kind="chapter-checklist" />)
+  fireEvent.change(screen.getByLabelText('名称'), { target: { value: '校样清单' } })
+  fireEvent.click(screen.getByRole('button', { name: '保存资料' }))
+  await waitFor(() => expect(api.upsertEntity).toHaveBeenCalledWith(expect.objectContaining({
+    title: '校样清单', content: checklist.content,
+  })))
+})
+
 it('ignores a save completion after switching projects', async () => {
   let resolve!: (data: ProjectData) => void
   api.upsertEntity.mockImplementationOnce(() => new Promise<ProjectData>(yes => { resolve = yes }))

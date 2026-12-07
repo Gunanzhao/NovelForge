@@ -210,6 +210,9 @@ export function EntityView({ kind }: { kind: EntityKind }) {
         content: {
           ...Object.fromEntries(Object.entries(draft.fields).filter(([, value]) => value.trim() !== '')),
           ...customContent,
+          ...(selected && (kind === 'chapter-checklist' || kind === 'checklist-template') &&
+            draft.fields.items === getObjectString(selected.content.items)
+            ? { items: selected.content.items } : {}),
         },
         tags: draft.tags.split(/[,，]/u).map((tag) => tag.trim()).filter(Boolean),
       })

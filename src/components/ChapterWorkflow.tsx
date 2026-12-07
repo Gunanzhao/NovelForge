@@ -1,6 +1,6 @@
 import { useUnsavedDraft } from '../hooks/useUnsavedDraft'
 import { markDraftSaved, setDraftSaving } from '../lib/draft-guard'
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { CheckCircle2, ListChecks, RefreshCw, Save } from 'lucide-react'
 import {
   checklistForChapter, checklistProgress, CHAPTER_WORKFLOW_STATUSES, chapterStageLabel,
@@ -61,6 +61,15 @@ export function ChapterChecklistInspector() {
   const chapter = document?.node.kind === 'chapter' ? document.node : null
   const checklist = chapter && data ? checklistForChapter(data.entities, chapter.id) : null
   const progress = checklistProgress(checklist)
+  const panel = useRef<HTMLDivElement>(null)
+  const requested = useAppStore(state => state.activeView === 'manuscript' && Boolean(checklist?.id) && state.selectedEntityId === checklist?.id)
+  useEffect(() => {
+    if (!requested || !panel.current) return
+    const disclosure = panel.current.closest('details')
+    if (disclosure) disclosure.open = true
+    panel.current.scrollIntoView?.({ block: 'nearest' })
+    useAppStore.setState({ selectedEntityId: null })
+  }, [requested])
 
   async function save(update: (value: ChapterChecklist) => ChapterChecklist = value => value) {
     if (!chapter || !data || !projectPath) return
@@ -94,7 +103,7 @@ export function ChapterChecklistInspector() {
   }, [])
 
   if (!chapter || !data || !projectPath) return null
-  return <div className="chapter-checklist-inspector"><div className="panel-title"><h3><ListChecks size={14} />检查事项</h3><span>{progress.completed} / {progress.total} · {progress.percent}%</span></div>{checklist ? <><ChapterStageSelect chapter={chapter} entities={data.entities} label="章节完成中的写作阶段" /><p className="field-hint">写作阶段与正文、看板及导出一致；勾选检查事项不会自动定稿。</p>{['self-check-complete', 'proofread-1', 'proofread-2'].includes(checklist.workflowStatus) && <p className="field-hint">{chapterStageLabel(chapter, data.entities)} · 保留原细分阶段：{CHAPTER_WORKFLOW_STATUSES.find(item => item.id === checklist.workflowStatus)?.label}</p>}<div className="chapter-checklist-items">{checklist.items.map((item) => <label key={item.id}><input type="checkbox" checked={item.completed} disabled={busy} onChange={() => updateItem(item.id)} /><span>{item.label}</span></label>)}</div><div className="progress-track"><div className="progress-bar" style={{ width: `${progress.percent}%` }} /></div></> : <><span className="field-hint">尚未建立检查清单；初始化会保留当前写作阶段，并复制项目检查模板。</span><Button variant="outline" disabled={busy} onClick={() => void save()}><ListChecks size={13} />初始化 Checklist</Button></>}</div>
+  return <div ref={panel} className="chapter-checklist-inspector"><div className="panel-title"><h3><ListChecks size={14} />检查事项</h3><span>{progress.completed} / {progress.total} · {progress.percent}%</span></div>{checklist ? <><ChapterStageSelect chapter={chapter} entities={data.entities} label="章节完成中的写作阶段" /><p className="field-hint">写作阶段与正文、看板及导出一致；勾选检查事项不会自动定稿。</p>{['self-check-complete', 'proofread-1', 'proofread-2'].includes(checklist.workflowStatus) && <p className="field-hint">{chapterStageLabel(chapter, data.entities)} · 保留原细分阶段：{CHAPTER_WORKFLOW_STATUSES.find(item => item.id === checklist.workflowStatus)?.label}</p>}<div className="chapter-checklist-items">{checklist.items.map((item) => <label key={item.id}><input type="checkbox" checked={item.completed} disabled={busy} onChange={() => updateItem(item.id)} /><span>{item.label}</span></label>)}</div><div className="progress-track"><div className="progress-bar" style={{ width: `${progress.percent}%` }} /></div></> : <><span className="field-hint">尚未建立检查清单；初始化会保留当前写作阶段，并复制项目检查模板。</span><Button variant="outline" disabled={busy} onClick={() => void save()}><ListChecks size={13} />初始化 Checklist</Button></>}</div>
 }
 
 export function ChecklistDashboard() {
