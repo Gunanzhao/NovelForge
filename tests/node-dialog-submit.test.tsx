@@ -4,6 +4,23 @@ import { NodeDialog } from '../src/components/ProjectDialogs'
 import { useAppStore } from '../src/stores/app-store'
 
 afterEach(() => { cleanup(); useAppStore.setState(useAppStore.getInitialState(),true) })
+it('leaves Escape to the IME while composing and closes after composition', () => {
+  const onClose = vi.fn()
+  const createNode = vi.fn()
+  useAppStore.setState({ createNode })
+  render(<NodeDialog kind="chapter" parentId="v" onClose={onClose} />)
+  const input = screen.getByPlaceholderText('第二章')
+  fireEvent.change(input, { target: { value: '雨夜' } })
+  fireEvent.keyDown(input, { key: 'Escape', isComposing: true })
+  fireEvent.keyDown(input, { key: 'Escape', keyCode: 229 })
+  fireEvent.keyDown(input, { key: 'Enter', keyCode: 229 })
+  expect(createNode).not.toHaveBeenCalled()
+  expect(onClose).not.toHaveBeenCalled()
+  expect(input).toHaveProperty('value', '雨夜')
+  fireEvent.keyDown(input, { key: 'Escape' })
+  expect(onClose).toHaveBeenCalledOnce()
+})
+
 it('allows only one create request while Enter is repeated', async () => {
   let finish!:()=>void
   const pending = new Promise<void>(resolve=>{finish=resolve})

@@ -104,7 +104,7 @@ export function NodeDialog({ kind, parentId, onClose }: { kind: NodeKind | null;
   return <Modal open={kind !== null} title={'新建' + label} onClose={() => { if (!inFlight.current) onClose() }}
     footer={<><Button variant="ghost" disabled={busy} onClick={onClose}>取消</Button><Button onClick={() => void submit()} disabled={busy || !title.trim()}>{busy ? '创建中…' : '创建'}</Button></>}>
     {error ? <div role="alert">{error}</div> : null}
-    <Field label={label + '标题'}><TextInput autoFocus disabled={busy} value={title} onChange={(event) => setTitle(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter' && !event.nativeEvent.isComposing) void submit() }} placeholder={kind === 'volume' ? '第二卷' : kind === 'chapter' ? '第二章' : '开场' } /></Field>
+    <Field label={label + '标题'}><TextInput autoFocus disabled={busy} value={title} onChange={(event) => setTitle(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter' && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229) void submit() }} placeholder={kind === 'volume' ? '第二卷' : kind === 'chapter' ? '第二章' : '开场' } /></Field>
   </Modal>
 }
 

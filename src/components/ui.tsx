@@ -36,6 +36,7 @@ export function Modal({ open, title, onClose, children, footer, className }: { o
     const focusable = () => Array.from(dialog.querySelectorAll<HTMLElement>('button:not([disabled]),input:not([disabled]),textarea:not([disabled]),select:not([disabled]),a[href],[tabindex="0"]')).filter(element => !element.closest('[hidden],[inert]'))
     if (!dialog.contains(document.activeElement)) (dialog.querySelector<HTMLElement>('.modal-body input,.modal-body textarea') ?? focusable()[0])?.focus()
     const key = (event: KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229) return
       if (dialog.closest('[hidden],[inert]') || Array.from(document.querySelectorAll('[role="dialog"]')).filter(item => !item.closest('[hidden],[inert]')).at(-1) !== dialog) return
       if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); closeRef.current(); return }
       if (event.key !== 'Tab') return
@@ -66,6 +67,7 @@ export function ActionMenu({ label, children }: { label: string; children: React
   useEffect(() => {
     const outside = (event: PointerEvent) => { if (ref.current && !ref.current.contains(event.target as Node)) ref.current.open = false }
     const escape = (event: KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229) return
       if (event.key === 'Escape' && ref.current?.open) { event.preventDefault(); event.stopPropagation(); ref.current.open = false; ref.current.querySelector('summary')?.focus() }
     }
     document.addEventListener('pointerdown', outside)
