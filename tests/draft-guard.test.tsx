@@ -1,10 +1,35 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
+import { useAppStore } from '../src/stores/app-store'
+import { projectApi } from '../src/lib/api'
+import { saveWorkspace } from '../src/lib/draft-guard'
 import { useState } from 'react'
 import { useUnsavedDraft } from '../src/hooks/useUnsavedDraft'
 import { UnsavedChangesDialog } from '../src/components/UnsavedChangesDialog'
 import { confirmDraftNavigation, decideDraftNavigation, dirtyDrafts, registerDraft, setDraftSaving, runGuarded, saveActiveDrafts } from '../src/lib/draft-guard'
 afterEach(async () => { await act(async () => { await decideDraftNavigation('cancel') }); cleanup() })
+it('saves a dirty manuscript after the form and propagates a manuscript failure', async () => {
+  const state = useAppStore.getState()
+  const saveForm = vi.fn(async () => true)
+  const path = 'save-all-' + crypto.randomUUID()
+  await state.createProject({ path, title: '校样', author: '', description: '', genre: '', targetWords: 0 })
+  useAppStore.getState().updateContent('刚刚改好的正文')
+  const saveDocument = vi.fn(state.saveCurrentDocument).mockResolvedValueOnce(false)
+  const unregister = registerDraft({ id: 'side-note', label: '批注', dirty: true, save: saveForm, discard: vi.fn() })
+  useAppStore.setState({ saveCurrentDocument: saveDocument, saveState: 'idle' })
+  try {
+    expect(await saveWorkspace('手动保存')).toBe(false)
+    expect(saveForm).toHaveBeenCalledOnce()
+    expect(saveDocument).toHaveBeenCalledWith('手动保存')
+    const retryForm = registerDraft({ id: 'side-note-2', label: '批注', dirty: true, save: saveForm, discard: vi.fn() })
+    try {
+      expect(await saveWorkspace('再次保存')).toBe(true)
+      const nodeId = useAppStore.getState().document!.node.id
+      expect((await projectApi.getDocument({ projectPath: path, nodeId })).content).toBe('刚刚改好的正文')
+    } finally { retryForm() }
+  } finally { unregister(); useAppStore.setState(state, true) }
+})
+
 function Form({ save }: { save: (value: string) => Promise<boolean> }) {
   const [value, setValue] = useState('')
   const [baseline, setBaseline] = useState('')

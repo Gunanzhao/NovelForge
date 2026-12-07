@@ -46,11 +46,19 @@ export async function decideDraftNavigation(choice: 'save' | 'discard' | 'cancel
   finish(true)
 }
 export async function saveWorkspace(reason: string) {
-  const { useAppStore } = await import('../stores/app-store')
+  const { useAppStore, captureProjectSession, isCurrentProjectSession } = await import('../stores/app-store')
   if (dirtyDrafts().length) {
+    const session = captureProjectSession()
+    const nodeId = useAppStore.getState().document?.node.id
     const saved = await saveActiveDrafts()
-    if (!saved) useAppStore.getState().setError(useDraftGuard.getState().error ?? '表单未保存')
-    return saved
+    if (!isCurrentProjectSession(session)) return false
+    const current = useAppStore.getState()
+    if (!saved) {
+      current.setError(useDraftGuard.getState().error ?? '表单未保存')
+      return false
+    }
+    if (current.document?.node.id !== nodeId) return false
+    if (!current.document || current.saveState === 'saved') return true
   }
   return useAppStore.getState().saveCurrentDocument(reason)
 }
