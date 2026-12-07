@@ -89,7 +89,7 @@ try {
   await click('替换选区')
   await waitFor(`editor().state.doc.toString()===${JSON.stringify(original.replace('风很冷。灯很暗。','风很暖。灯很亮。'))}`)
   await capture('cancel-and-retry-success')
-  await click('取消')
+  await click('清除结果')
   await ev(`editor().focus();editor().dispatch({selection:{anchor:${start},head:${start+8}}})`)
   await click('使用当前选区/光标')
   await click('运行辅助')

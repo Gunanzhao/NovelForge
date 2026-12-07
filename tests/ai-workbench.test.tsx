@@ -18,6 +18,15 @@ beforeEach(() => {
 })
 afterEach(cleanup)
 
+it('keeps a completed result and manual edits when Escape is pressed in the workbench', async () => {
+  render(<AiAssistantView />)
+  fireEvent.click(screen.getByRole('button', { name: '生成摘录 / 模板' }))
+  const result = await screen.findByLabelText('摘录与模板结果')
+  fireEvent.change(result, { target: { value: '作者手动修改的摘要' } })
+  fireEvent.keyDown(result, { key: 'Escape' })
+  expect(useAiTask.getState().result?.content).toBe('作者手动修改的摘要')
+})
+
 it('labels offline excerpts honestly and offers no direct manuscript application', async () => {
   render(<AiAssistantView />)
   expect(screen.queryByRole('button', { name: '续写' })).toBeNull()

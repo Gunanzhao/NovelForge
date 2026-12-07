@@ -94,10 +94,9 @@ export function AiAssistantView({ compact = false, visible = true, onExpand, onD
   }, [consumeAiAction, requestedAiAction, setError])
   useEffect(() => {
     const key = (event: KeyboardEvent) => {
-      if (!visible || event.key !== 'Escape' || [...globalThis.document.querySelectorAll('[role="dialog"]')].some(dialog => !dialog.closest('[hidden],[inert]'))) return
+      if (!visible || event.defaultPrevented || event.isComposing || event.keyCode === 229 || event.key !== 'Escape' || [...globalThis.document.querySelectorAll('[role="dialog"]')].some(dialog => !dialog.closest('[hidden],[inert]'))) return
       if (compact) { onDismiss?.(); return }
       if (useAiTask.getState().id) useAiTask.getState().stop()
-      else useAiTask.getState().clear()
     }
     window.addEventListener('keydown', key)
     return () => window.removeEventListener('keydown', key)
@@ -306,7 +305,7 @@ export function AiAssistantView({ compact = false, visible = true, onExpand, onD
           <div className="ai-result-actions">
             <Button variant="outline" onClick={() => void navigator.clipboard?.writeText(result.content)}><Clipboard size={13} />复制</Button>
             {resultApplication === 'builtin' ? <Button variant="outline" disabled={busy} title="使用左侧当前任务、要求和参考资料" onClick={() => void runAssistant()}>{offlineResult ? '重新整理' : '重新生成'}</Button> : null}
-            <Button variant="outline" disabled={busy} onClick={task.clear}>取消</Button>
+            <Button variant="outline" disabled={busy} onClick={task.clear}>清除结果</Button>
             {resultComplete && task.target?.kind === 'chapter' && <Button variant="outline" disabled={busy || !targetCurrent} onClick={() => runGuarded(() => { const target=task.target!;useMemoryImport.setState({draft:{...parseMemoryDraft(target.node,target.originalContent,result.content),projectPath:target.project,session:target.session}});useAppStore.getState().setView('chapter-memory') })}>审阅为章节记忆草稿</Button>}
             {document && resultComplete && !busy && !offlineResult ? selectionAction ? <><Button variant="outline" disabled={!targetCurrent || task.target?.conflict} onClick={() => task.insert('after')}>插入选区后</Button><Button disabled={!targetCurrent || !task.edits.some(edit => edit.state === 'pending') || task.edits.some(edit => edit.state === 'pending' && edit.conflict)} onClick={() => task.accept()}>替换选区</Button></> : task.application === 'analyze' ? null : <><Button disabled={!targetCurrent} onClick={() => applyResult('append')}>{task.target?.kind === 'cursor' ? '插入原光标处' : resultApplication === 'generate' ? '插入后方' : '追加到正文'}</Button>{resultApplication === 'builtin' && task.target?.kind === 'chapter' ? <Button variant="outline" disabled={!targetCurrent} onClick={() => applyResult('replace')}>替换当前正文</Button> : null}</> : null}
           </div>
