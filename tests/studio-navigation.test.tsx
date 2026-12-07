@@ -142,6 +142,27 @@ it('filters recent projects by title or path and opens the selected original pat
   expect(screen.getByText('森林之书')).toBeTruthy()
 })
 
+it('moves a chapter to the dropped sibling position in both directions', async () => {
+  const path = 'studio-drop-' + crypto.randomUUID()
+  let data = await projectApi.create({ path, title: '顺序', author: '', description: '', genre: '', targetWords: 0 })
+  const volume = data.nodes.find(node => node.kind === 'volume')!
+  for (const title of ['第二章', '第三章', '第四章']) {
+    data = await projectApi.createNode({ projectPath: path, kind: 'chapter', title, parentId: volume.id })
+  }
+  useAppStore.setState({ projectPath: path, data })
+  render(<ContextMenuProvider fallbackItems={[]}><Sidebar onAddNode={vi.fn()} onMoveNode={vi.fn()} onCopyNode={vi.fn()} onExportNode={vi.fn()} /></ContextMenuProvider>)
+  fireEvent.click(screen.getByRole('button', { name: volume.title }))
+  const row = (name: string) => screen.getByRole('button', { name }).closest('.tree-row')!
+  const order = () => useAppStore.getState().data!.nodes.filter(node => node.kind === 'chapter')
+    .sort((a, b) => a.orderIndex - b.orderIndex).map(node => node.title)
+  fireEvent.dragStart(row('第一章'))
+  fireEvent.drop(row('第四章'))
+  await waitFor(() => expect(order()).toEqual(['第二章', '第三章', '第四章', '第一章']))
+  fireEvent.dragStart(row('第一章'))
+  fireEvent.drop(row('第二章'))
+  await waitFor(() => expect(order()).toEqual(['第一章', '第二章', '第三章', '第四章']))
+})
+
 it('opens quick navigation from the toolbar and exposes a focus mode action', () => {
   const quickOpen = vi.fn(),
     toggleFocusMode = vi.fn()

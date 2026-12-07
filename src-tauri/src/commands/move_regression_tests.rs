@@ -47,6 +47,51 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn sibling_drop_uses_visible_positions_after_a_chapter_is_deleted() {
+    let fixture = Fixture::new();
+    let data = fixture.project();
+    let volume = data
+        .nodes
+        .iter()
+        .find(|node| node.kind == "volume")
+        .unwrap();
+    let first = data
+        .nodes
+        .iter()
+        .find(|node| node.kind == "chapter")
+        .unwrap();
+    let removed = fixture.node("chapter", Some(&volume.id), "移除");
+    let third = fixture.node("chapter", Some(&volume.id), "第三章");
+    let last = fixture.node("chapter", Some(&volume.id), "第四章");
+    delete_node(crate::models::NodeActionInput {
+        project_path: fixture.path(),
+        node_id: removed.id,
+    })
+    .unwrap();
+    let result = move_node(MoveNodeInput {
+        project_path: fixture.path(),
+        node_id: first.id.clone(),
+        target_parent_id: Some(volume.id.clone()),
+        target_order_index: Some(2),
+    })
+    .unwrap();
+    let chapters: Vec<_> = result
+        .nodes
+        .iter()
+        .filter(|node| node.kind == "chapter")
+        .map(|node| (&node.id, node.order_index, &node.file_path))
+        .collect();
+    assert_eq!(
+        chapters,
+        vec![
+            (&third.id, 0, &third.file_path),
+            (&last.id, 1, &last.file_path),
+            (&first.id, 2, &first.file_path)
+        ]
+    );
+}
+
+#[test]
 fn sql_failure_restores_cross_volume_chapter_sections_and_rebuilt_parents() {
     let fixture = Fixture::new();
     let initial = fixture.project();

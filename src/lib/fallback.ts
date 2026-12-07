@@ -498,11 +498,20 @@ export async function fallbackInvoke<T>(command: string, args: Record<string, un
     const requested = typeof input?.targetOrderIndex === 'number' ? input.targetOrderIndex : siblings.length
     const targetOrder = Math.max(0, Math.min(requested, siblings.length))
     const oldParentId = current.parentId
+    if (oldParentId === targetParentId) {
+      siblings.sort((left, right) => left.orderIndex - right.orderIndex)
+      siblings.splice(targetOrder, 0, current)
+      siblings.forEach((sibling, index) => { sibling.orderIndex = index })
+      current.updatedAt = new Date().toISOString()
+      updateTime(store.data)
+      persist(projectPath, store)
+      return store.data as T
+    }
     const oldOrder = current.orderIndex
     const oldPath = current.filePath
     for (const sibling of store.data.nodes.filter((item) => item.parentId === oldParentId && item.id !== id && item.orderIndex > oldOrder)) sibling.orderIndex -= 1
     for (const sibling of store.data.nodes.filter((item) => item.parentId === targetParentId && item.id !== id && item.orderIndex >= targetOrder)) sibling.orderIndex += 1
-    const newPath = oldParentId === targetParentId ? oldPath : fallbackNodePath(store, current.kind, targetParent, targetOrder)
+    const newPath = fallbackNodePath(store, current.kind, targetParent, targetOrder)
     current.parentId = targetParentId
     current.orderIndex = targetOrder
     current.filePath = newPath

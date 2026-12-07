@@ -525,17 +525,15 @@ export function Sidebar({
     setDraggedNodeId(null)
     if (!source || source.id === target.id) return
     if (source.parentId === target.parentId) {
-      void reorderNode(
-        source.id,
-        source.orderIndex < target.orderIndex ? 'down' : 'up',
-      )
+      const targetIndex = siblingNodes(target).findIndex(node => node.id === target.id)
+      void moveNode(source.id, target.parentId, targetIndex).catch(setError)
       return
     }
     if (
       (source.kind === 'chapter' && target.kind === 'volume') ||
       (source.kind === 'section' && target.kind === 'chapter')
     ) {
-      void moveNode(source.id, target.id)
+      void moveNode(source.id, target.id).catch(setError)
     }
   }
   return (

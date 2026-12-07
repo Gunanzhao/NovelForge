@@ -388,55 +388,48 @@ pub fn move_node(input: MoveNodeInput) -> Result<ProjectData, String> {
         return Err("不能将节点移动到自己的后代下面".to_string());
     }
 
-    let sibling_count: i64 = connection
-        .query_row(
-            "SELECT COUNT(*) FROM nodes WHERE parent_id IS ?1 AND deleted_at IS NULL",
-            params![target_parent_id],
-            |row| row.get(0),
-        )
-        .map_err(|error| format!("读取目标顺序失败：{}", error))?;
-    let requested_order = input.target_order_index.unwrap_or(sibling_count);
-    let max_order = if current.parent_id.as_deref() == target_parent_id {
-        sibling_count.saturating_sub(1)
-    } else {
-        sibling_count
-    };
-    let target_order = requested_order.clamp(0, max_order);
-
+    // The drop position is in the visible sibling list. Deleted siblings can leave gaps in order_index.
     if current.parent_id.as_deref() == target_parent_id {
-        if target_order != current.order_index {
-            let transaction = connection
-                .transaction()
-                .map_err(|error| format!("无法开始排序事务：{}", error))?;
-            if target_order < current.order_index {
-                transaction
-                    .execute(
-                        "UPDATE nodes SET order_index = order_index + 1 WHERE parent_id IS ?1 AND order_index >= ?2 AND order_index < ?3 AND deleted_at IS NULL",
-                        params![current.parent_id.clone(), target_order, current.order_index],
-                    )
-                    .map_err(|error| format!("更新节点顺序失败：{}", error))?;
-            } else {
-                transaction
-                    .execute(
-                        "UPDATE nodes SET order_index = order_index - 1 WHERE parent_id IS ?1 AND order_index > ?2 AND order_index <= ?3 AND deleted_at IS NULL",
-                        params![current.parent_id.clone(), current.order_index, target_order],
-                    )
-                    .map_err(|error| format!("更新节点顺序失败：{}", error))?;
+        let transaction = connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|error| format!("无法开始排序事务：{error}"))?;
+        let mut siblings: Vec<_> = storage::all_nodes(&transaction, false)?
+            .into_iter()
+            .filter(|node| node.parent_id.as_deref() == target_parent_id)
+            .collect();
+        let from = siblings
+            .iter()
+            .position(|node| node.id == current.id)
+            .ok_or("节点位置已变化，请重新拖动")?;
+        let moving = siblings.remove(from);
+        let last = siblings.len() as i64;
+        let to = input.target_order_index.unwrap_or(last).clamp(0, last) as usize;
+        siblings.insert(to, moving);
+        let updated_at = storage::now();
+        for (index, node) in siblings.iter().enumerate() {
+            let order = index as i64;
+            if order != node.order_index {
+                transaction.execute(
+                    "UPDATE nodes SET order_index = ?1, updated_at = CASE WHEN id = ?2 THEN ?3 ELSE updated_at END WHERE id = ?4",
+                    params![order, current.id, updated_at, node.id],
+                ).map_err(|error| format!("更新节点顺序失败：{error}"))?;
             }
-            transaction
-                .execute(
-                    "UPDATE nodes SET order_index = ?1, updated_at = ?2 WHERE id = ?3",
-                    params![target_order, storage::now(), current.id],
-                )
-                .map_err(|error| format!("更新节点顺序失败：{}", error))?;
-            transaction
-                .commit()
-                .map_err(|error| format!("提交节点排序失败：{}", error))?;
-            storage::touch_project(&root)?;
         }
+        transaction
+            .commit()
+            .map_err(|error| format!("提交节点排序失败：{error}"))?;
+        storage::touch_project(&root)?;
         return project_data(&root, &connection);
     }
 
+    let sibling_count = nodes
+        .iter()
+        .filter(|node| node.parent_id.as_deref() == target_parent_id)
+        .count() as i64;
+    let target_order = input
+        .target_order_index
+        .unwrap_or(sibling_count)
+        .clamp(0, sibling_count);
     let (target_path, _) = next_node_location(
         &root,
         &allocation_nodes,
