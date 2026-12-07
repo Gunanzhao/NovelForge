@@ -95,7 +95,7 @@ function readStore(path: string) {
 
 const starterBody = '# 第一章\n\n从这里开始你的故事。\n'
 
-function makeProject(input: ProjectInput): FallbackStore {
+function makeProject(input: ProjectInput, withStarterChapter: boolean): FallbackStore {
   const createdAt = new Date().toISOString()
   const projectId = uid()
   const volumeId = uid()
@@ -104,7 +104,6 @@ function makeProject(input: ProjectInput): FallbackStore {
     id: chapterId, kind: 'chapter', parentId: volumeId, title: '第一章', orderIndex: 0,
     status: 'draft', filePath: 'manuscript/volume_001/chapter_001.md', createdAt, updatedAt: createdAt,
   }
-  const content = starterBody
   return {
     data: {
       project: {
@@ -115,11 +114,11 @@ function makeProject(input: ProjectInput): FallbackStore {
       nodes: [{
         id: volumeId, kind: 'volume', parentId: null, title: '第一卷', orderIndex: 0,
         status: 'not-started', filePath: 'manuscript/volume_001', createdAt, updatedAt: createdAt,
-      }, chapter],
-      entities: [fallbackChecklistEntity(chapter, [], createdAt)],
+      }, ...(withStarterChapter ? [chapter] : [])],
+      entities: withStarterChapter ? [fallbackChecklistEntity(chapter, [], createdAt)] : [],
       recovery: [],
     },
-    documents: { [chapterId]: content },
+    documents: withStarterChapter ? { [chapterId]: starterBody } : {},
     importRequests: {},
     wikiRenames: [],
     annotationTracking: {},
@@ -373,14 +372,14 @@ function restoreTrashSnapshot(store: FallbackStore, trash: TrashItem) {
 }
 
 export async function fallbackInvoke<T>(command: string, args: Record<string, unknown>): Promise<T> {
-  if (command === 'create_project') {
+  if (command === 'create_project' || command === 'create_import_project') {
     const input = args.input as ProjectInput
     if (!input || typeof input !== 'object') throw new Error('项目输入无效')
     if (typeof input?.path !== 'string' || !input.path.trim()) throw new Error('项目路径不能为空')
     if (typeof input?.title !== 'string' || !input.title.trim()) throw new Error('作品名不能为空')
     if (!Number.isSafeInteger(input?.targetWords) || input.targetWords < 0) throw new Error('目标字数无效')
     if (readStore(input.path)) throw new Error('该浏览器项目已经存在')
-    const store = makeProject(input)
+    const store = makeProject(input, command === 'create_project')
     persist(input.path, store)
     return store.data as T
   }

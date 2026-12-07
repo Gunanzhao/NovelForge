@@ -93,6 +93,7 @@ pub fn run() {
             commands::backup::restore_backup,
             commands::navigation::open_external_url,
             commands::project::create_project,
+            commands::project::create_import_project,
             commands::project::open_project,
             commands::rescue::inspect_project_rescue,
             commands::rescue::verify_project_recovery,

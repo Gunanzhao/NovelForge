@@ -2,6 +2,7 @@ import type { EntityKind } from './types'
 
 declare module './types' {
   interface ProjectInput {
+    forManuscriptImport?: boolean
     path: string
     title: string
     author: string

@@ -26,8 +26,9 @@ export const projectsApi = {
       : Promise.resolve(),
   retain: (path: string, token: string) =>
     command<void>('retain_project_lease', { path, token }, 'desktopOnly'),
-  create: async (input: ProjectInput) => {
-    const data = await command<ProjectData>('create_project', { input })
+  create: async ({ forManuscriptImport, ...input }: ProjectInput) => {
+    const name = forManuscriptImport ? 'create_import_project' : 'create_project'
+    const data = await command<ProjectData>(name, { input })
     return isDesktop ? openProjectWithLease(input.path) : data
   },
   open: openProjectWithLease,

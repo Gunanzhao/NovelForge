@@ -4,11 +4,25 @@ pub(super) const STARTER_BODY: &str = "# 第一章\n\n从这里开始你的故�
 
 #[tauri::command]
 pub fn create_project(input: ProjectInput) -> Result<ProjectData, String> {
+    create_with_starter_chapter(input, true)
+}
+
+#[tauri::command]
+pub fn create_import_project(input: ProjectInput) -> Result<ProjectData, String> {
+    create_with_starter_chapter(input, false)
+}
+
+fn create_with_starter_chapter(
+    input: ProjectInput,
+    with_starter_chapter: bool,
+) -> Result<ProjectData, String> {
     if input.title.trim().is_empty() {
         return Err("作品名不能为空".to_string());
     }
     let root = storage::new_project_root(&input.path)?;
-    create_project_staged(root, input, initialize_project)
+    create_project_staged(root, input, |root, input| {
+        initialize_project(root, input, with_starter_chapter)
+    })
 }
 
 fn create_project_staged(
@@ -50,7 +64,11 @@ fn create_project_staged(
     Ok(data)
 }
 
-fn initialize_project(root: PathBuf, input: ProjectInput) -> Result<ProjectData, String> {
+fn initialize_project(
+    root: PathBuf,
+    input: ProjectInput,
+    with_starter_chapter: bool,
+) -> Result<ProjectData, String> {
     storage::create_project_directories(&root)?;
     let timestamp = storage::now();
     let metadata = ProjectMetadata {
@@ -95,43 +113,45 @@ fn initialize_project(root: PathBuf, input: ProjectInput) -> Result<ProjectData,
         },
     )?;
 
-    let chapter_id = storage::new_id();
-    let chapter_path = "manuscript/volume_001/chapter_001.md".to_string();
-    let chapter = NodeRecord {
-        id: chapter_id.clone(),
-        kind: "chapter".to_string(),
-        parent_id: Some(volume_id),
-        title: "第一章".to_string(),
-        order_index: 0,
-        status: "draft".to_string(),
-        file_path: chapter_path.clone(),
-        created_at: timestamp.clone(),
-        updated_at: timestamp,
-        deleted_at: None,
-        deleted_path: None,
-    };
-    let starter = storage::markdown_node(
-        &chapter.id,
-        &chapter.kind,
-        chapter.parent_id.as_deref(),
-        &chapter.status,
-        &chapter.created_at,
-        &chapter.updated_at,
-        STARTER_BODY,
-    );
-    storage::atomic_write(
-        &storage::safe_relative(&root, &chapter_path)?,
-        starter.as_bytes(),
-    )?;
-    insert_node(&connection, &chapter)?;
-    storage::index_record(
-        &connection,
-        &chapter.id,
-        &chapter.kind,
-        &chapter.title,
-        STARTER_BODY,
-        &chapter.file_path,
-    )?;
+    if with_starter_chapter {
+        let chapter_id = storage::new_id();
+        let chapter_path = "manuscript/volume_001/chapter_001.md".to_string();
+        let chapter = NodeRecord {
+            id: chapter_id.clone(),
+            kind: "chapter".to_string(),
+            parent_id: Some(volume_id),
+            title: "第一章".to_string(),
+            order_index: 0,
+            status: "draft".to_string(),
+            file_path: chapter_path.clone(),
+            created_at: timestamp.clone(),
+            updated_at: timestamp,
+            deleted_at: None,
+            deleted_path: None,
+        };
+        let starter = storage::markdown_node(
+            &chapter.id,
+            &chapter.kind,
+            chapter.parent_id.as_deref(),
+            &chapter.status,
+            &chapter.created_at,
+            &chapter.updated_at,
+            STARTER_BODY,
+        );
+        storage::atomic_write(
+            &storage::safe_relative(&root, &chapter_path)?,
+            starter.as_bytes(),
+        )?;
+        insert_node(&connection, &chapter)?;
+        storage::index_record(
+            &connection,
+            &chapter.id,
+            &chapter.kind,
+            &chapter.title,
+            STARTER_BODY,
+            &chapter.file_path,
+        )?;
+    }
     let _ = storage::append_log(&root, "INFO", "project_created");
     project_data(&root, &connection)
 }
@@ -272,6 +292,15 @@ mod initialization_tests {
         fs::remove_dir_all(base).unwrap();
     }
     #[test]
+    fn import_project_starts_with_one_empty_volume() {
+        let (base, target) = fixture();
+        let data = create_import_project(input(&target)).unwrap();
+        assert_eq!(data.nodes.len(), 1);
+        assert_eq!(data.nodes[0].kind, "volume");
+        assert!(!target.join("manuscript/volume_001/chapter_001.md").exists());
+        fs::remove_dir_all(base).unwrap();
+    }
+    #[test]
     fn initialization_failure_leaves_destination_empty_and_removes_stage() {
         let (base, target) = fixture();
         let error = create_project_staged(target.clone(), input(&target), |stage, _| {
@@ -289,7 +318,7 @@ mod initialization_tests {
         let (base, target) = fixture();
         let sentinel = target.join("concurrent.txt");
         let result = create_project_staged(target.clone(), input(&target), |stage, value| {
-            let data = initialize_project(stage, value)?;
+            let data = initialize_project(stage, value, true)?;
             fs::write(&sentinel, "CONCURRENT_WRITER").unwrap();
             Ok(data)
         });

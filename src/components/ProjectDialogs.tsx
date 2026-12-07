@@ -47,6 +47,7 @@ export function ProjectDialog({ mode, onClose }: { mode: 'new' | 'open' | 'impor
       if (mode !== 'open') {
         const input: ProjectInput = {
           path: path.trim(), title, author, description, genre,
+          ...(mode === 'import' ? { forManuscriptImport: true } : {}),
           targetWords: Number.parseInt(targetWords, 10) || 300000,
         }
         await createProject(input)

@@ -1,5 +1,6 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
+import { projectApi } from '../src/lib/api'
 import { ProjectDialog } from '../src/components/ProjectDialogs'
 import { useAppStore } from '../src/stores/app-store'
 
@@ -15,6 +16,14 @@ it('creates an independent project then opens the existing import preview workfl
   await waitFor(() => expect(close).toHaveBeenCalledOnce())
   expect(useAppStore.getState().data?.project.title).toBe('旧稿导入')
   expect(useAppStore.getState().activeView).toBe('manuscript-import')
+  const state = useAppStore.getState()
+  expect(state.data?.nodes.map(node => node.kind)).toEqual(['volume'])
+  const chapter = { title: '第一章', content: '我自己的开篇。' }
+  const imported = await projectApi.importManuscript({
+    projectPath: state.projectPath!, parentId: state.data!.nodes[0].id,
+    chapters: [chapter], requestId: crypto.randomUUID(),
+  })
+  expect(imported.nodes.filter(node => node.kind === 'chapter').map(node => node.title)).toEqual(['第一章'])
 })
 it('does not navigate to import when project creation is cancelled', async () => {
   const create = vi.fn().mockResolvedValue(undefined), close = vi.fn()
