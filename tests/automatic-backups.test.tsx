@@ -26,6 +26,22 @@ it('deduplicates simultaneous automatic runs and ignores results from previous p
   useAppStore.setState({projectPath:'other',projectSession:2});useAutoBackup.setState({path:'other',status:null,busy:false})
   done(status);await Promise.all([first,second]);expect(useAutoBackup.getState().path).toBe('other');expect(useAutoBackup.getState().status).toBeNull()
 })
+it('shows the command error on manual check and confirms a verified replacement on retry', async () => {
+  const lastError = '最近备份不可用，重新创建失败：备份缺失正文：空卷'
+  const message = '最近备份不可用，已重新创建独立备份并通过完整校验'
+  api.runAutoBackup.mockResolvedValueOnce({ ...status, settings: { ...status.settings, lastError } })
+    .mockResolvedValueOnce({ ...status, message })
+  render(<AutoBackupSettings projectPath="project" />)
+  const check = screen.getByRole('button', { name: '立即检查并备份' })
+  await waitFor(() => expect((check as HTMLButtonElement).disabled).toBe(false))
+  fireEvent.click(check)
+  expect((await screen.findByRole('alert')).textContent).toBe(lastError)
+  expect(api.runAutoBackup).toHaveBeenCalledWith({ projectPath: 'project', manual: true })
+  expect(screen.queryByRole('status')).toBeNull()
+  fireEvent.click(check)
+  expect((await screen.findByRole('status')).textContent).toBe(message)
+  expect(screen.queryByRole('alert')).toBeNull()
+})
 it('requires a visible cleanup preview before invoking deletion',async()=>{
   const archive={id:'old',path:'D:/backups/old.nfbackup',createdAt:'2026-09-01T00:00:00Z',bytes:100,sha256:'abc'}
   api.autoBackupStatus.mockResolvedValue({...status,cleanup:[archive],settings:{...status.settings,archives:[archive]}});api.cleanupAutoBackups.mockResolvedValue(status)

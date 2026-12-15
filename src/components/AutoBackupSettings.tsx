@@ -53,7 +53,7 @@ export function AutoBackupSettings({projectPath}:{projectPath:string}) {
   if(!isDesktop)return null
   return <Panel id="automatic-backup-settings" tabIndex={-1} className="settings-card automatic-backup-settings"><h2>自动备份与恢复中心</h2>
     <div className="backup-health"><div><strong>正文保存</strong><span>{saved==='saved'?'当前正文已保存':saved==='saving'?'正在保存':saved==='error'?'保存失败':'有待保存内容'}</span></div><div><strong>项目内历史</strong><span>正文快照与资料版本保存在当前项目内</span></div><div><strong>独立目录备份</strong><span>{running?'正在备份…':shared?.settings.lastSuccess?'最近成功：'+new Date(shared.settings.lastSuccess).toLocaleString():'尚无自动备份成功记录'}</span></div></div>
-    <p className="field-hint">独立备份需选择项目之外的文件夹。每日模式每天最多自动创建一次；会话模式在停止编辑两分钟后或关闭项目/窗口前检查。内容未变化时跳过。设置只保存在本机当前项目中。</p>
+    <p className="field-hint">独立备份需选择项目之外的文件夹。每日模式每天最多自动创建一次。会话模式在停止编辑两分钟后或关闭项目/窗口前检查。内容未变化且最近备份通过校验时跳过。备份移走或损坏后，可立即检查并补建。设置只保存在本机当前项目中。</p>
     <div className="automatic-backup-form" inert={busy||running}>
       <label className="entity-history-field"><input type="checkbox" checked={settings.enabled} onChange={event=>setSettings(previous=>({...previous,enabled:event.target.checked}))} />启用自动备份</label>
       <Field label="独立备份目录"><div className="input-with-action"><TextInput value={settings.directory} readOnly placeholder="尚未选择" /><Button variant="outline" onClick={()=>void choose()}>选择目录</Button></div></Field>

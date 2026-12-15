@@ -37,10 +37,13 @@ fn ignored(name: &str) -> bool {
         || name.starts_with(".novelforge/index/")
         || name.starts_with(".novelforge/exports/")
 }
+type FileSnapshot = BTreeMap<String, (u64, std::time::SystemTime)>;
+
 fn list(
     root: &Path,
     directory: &Path,
-    files: &mut BTreeMap<String, (u64, std::time::SystemTime)>,
+    mut files: Option<&mut FileSnapshot>,
+    mut directories: Option<&mut Vec<String>>,
 ) -> Result<(), String> {
     for item in fs::read_dir(directory).map_err(|e| e.to_string())? {
         let item = item.map_err(|e| e.to_string())?;
@@ -50,17 +53,25 @@ fn list(
             .map_err(|e| e.to_string())?
             .to_string_lossy()
             .replace('\\', "/");
-        if ignored(&name) {
+        // Only the final consistency scan collects directories. In an excluded
+        // subtree keep the directory structure and link checks, but no files.
+        let included = files.as_deref_mut().filter(|_| !ignored(&name));
+        if included.is_none() && directories.is_none() {
             continue;
         }
         let metadata = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
         if metadata.file_type().is_symlink() {
             return Err(format!("备份不跟随符号链接：{name}"));
         }
-        storage::ensure_within_root(root, &path)?;
+        if included.is_some() || metadata.is_dir() {
+            storage::ensure_within_root(root, &path)?;
+        }
         if metadata.is_dir() {
-            list(root, &path, files)?;
-        } else if metadata.is_file() {
+            if let Some(dirs) = directories.as_deref_mut() {
+                dirs.push(name);
+            }
+            list(root, &path, included, directories.as_deref_mut())?;
+        } else if let Some(files) = included.filter(|_| metadata.is_file()) {
             files.insert(
                 name,
                 (
@@ -309,7 +320,9 @@ fn extract_and_validate<R: Read + Seek>(
             return Err(format!("恢复时校验失败：{name}"));
         }
     }
-    storage::read_project_json(stage)?;
+    // Use the same read-only version gate as open_project, before publishing
+    // the restored directory. Opening the project here would mutate the index.
+    storage::errors::check_compatibility(stage).map_err(|e| e.to_string())?;
     let db = Connection::open_with_flags(
         stage.join(".novelforge/database.sqlite"),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -335,6 +348,17 @@ fn verify_project<R: Read + Seek>(archive: &mut ZipArchive<R>) -> Result<Manifes
     cleanup?;
     Ok(value)
 }
+fn open_archive(file: fs::File) -> Result<ZipArchive<fs::File>, String> {
+    ZipArchive::new(file).map_err(|e| format!("备份包损坏或格式无效：{e}"))
+}
+pub(super) fn validate_file(file: fs::File, path: String) -> Result<BackupReport, String> {
+    let value = verify_project(&mut open_archive(file)?)?;
+    Ok(BackupReport {
+        path,
+        file_count: value.files.len(),
+        total_bytes: value.files.values().map(|e| e.size).sum(),
+    })
+}
 pub(crate) fn create(path: String, directory: String) -> Result<BackupReport, String> {
     let (root, connection) = project_connection(&path)?;
     let root = root.canonicalize().map_err(|e| e.to_string())?;
@@ -350,26 +374,34 @@ pub(crate) fn create(path: String, directory: String) -> Result<BackupReport, St
         Utc::now().format("%Y%m%d-%H%M%S")
     ));
     let snapshot = parent.join(format!(".novelforge-db-{id}.tmp"));
+    create_at(&root, &connection, &output, &snapshot)
+}
+fn create_at(
+    root: &Path,
+    connection: &Connection,
+    output: &Path,
+    snapshot: &Path,
+) -> Result<BackupReport, String> {
+    validate_references(root, connection)?;
+    let version: i64 = connection
+        .query_row("PRAGMA data_version", [], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    let mut before = BTreeMap::new();
+    list(root, root, Some(&mut before), None)?;
+    // VACUUM INTO accepts an empty file. Reserve it first so even a failed
+    // operation only cleans up files created by this invocation.
+    fs::File::create_new(snapshot).map_err(|e| format!("无法创建数据库快照：{e}"))?;
+    let mut created_output = false;
     let result = (|| {
-        validate_references(&root, &connection)?;
-        let version: i64 = connection
-            .query_row("PRAGMA data_version", [], |r| r.get(0))
-            .map_err(|e| e.to_string())?;
-        let mut before = BTreeMap::new();
-        list(&root, &root, &mut before)?;
         connection
             .execute(
                 "VACUUM INTO ?1",
                 params![snapshot.to_string_lossy().as_ref()],
             )
             .map_err(|e| format!("数据库快照失败：{e}"))?;
-        let mut writer = ZipWriter::new(
-            fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&output)
-                .map_err(|e| e.to_string())?,
-        );
+        let archive = fs::File::create_new(output).map_err(|e| format!("无法创建备份包：{e}"))?;
+        created_output = true;
+        let mut writer = ZipWriter::new(archive);
         let mut files = BTreeMap::new();
         let mut total = 0;
         let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
@@ -382,9 +414,9 @@ pub(crate) fn create(path: String, directory: String) -> Result<BackupReport, St
                 return Err(format!("项目中存在不支持的备份路径：{name}"));
             }
             let source = if name == ".novelforge/database.sqlite" {
-                snapshot.clone()
+                snapshot.to_owned()
             } else {
-                storage::safe_relative(&root, name)?
+                storage::safe_relative(root, name)?
             };
             writer
                 .start_file(name, options)
@@ -398,37 +430,14 @@ pub(crate) fn create(path: String, directory: String) -> Result<BackupReport, St
             files.insert(name.into(), entry);
         }
         let mut after = BTreeMap::new();
-        list(&root, &root, &mut after)?;
+        let mut directories = Vec::new();
+        list(root, root, Some(&mut after), Some(&mut directories))?;
         let after_version: i64 = connection
             .query_row("PRAGMA data_version", [], |r| r.get(0))
             .map_err(|e| e.to_string())?;
         if before != after || version != after_version {
             return Err("备份期间项目发生变化，请稍后重试以获得一致副本".into());
         }
-        let count = files.len();
-        fn collect(root: &Path, dir: &Path, out: &mut Vec<String>) -> Result<(), String> {
-            for item in fs::read_dir(dir).map_err(|e| e.to_string())? {
-                let item = item.map_err(|e| e.to_string())?;
-                let path = item.path();
-                let meta = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
-                if meta.file_type().is_symlink() {
-                    return Err("备份期间目录出现符号链接，请重试".into());
-                }
-                if meta.is_dir() {
-                    storage::ensure_within_root(root, &path)?;
-                    out.push(
-                        path.strip_prefix(root)
-                            .map_err(|e| e.to_string())?
-                            .to_string_lossy()
-                            .replace('\\', "/"),
-                    );
-                    collect(root, &path, out)?;
-                }
-            }
-            Ok(())
-        }
-        let mut directories = Vec::new();
-        collect(&root, &root, &mut directories)?;
         let value = Manifest {
             format: 1,
             created_at: storage::now(),
@@ -446,17 +455,13 @@ pub(crate) fn create(path: String, directory: String) -> Result<BackupReport, St
             .map_err(|e| e.to_string())?
             .sync_all()
             .map_err(|e| e.to_string())?;
-        let mut archive = ZipArchive::new(fs::File::open(&output).map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string())?;
-        verify_project(&mut archive)?;
-        Ok(BackupReport {
-            path: output.to_string_lossy().into_owned(),
-            file_count: count,
-            total_bytes: total,
-        })
+        validate_file(
+            fs::File::open(output).map_err(|e| e.to_string())?,
+            output.to_string_lossy().into_owned(),
+        )
     })();
     let _ = fs::remove_file(snapshot);
-    if result.is_err() {
+    if created_output && result.is_err() {
         let _ = fs::remove_file(output);
     }
     result
@@ -470,14 +475,7 @@ pub async fn backup_project(path: String, directory: String) -> Result<BackupRep
 #[tauri::command]
 pub async fn validate_backup(path: String) -> Result<BackupReport, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let mut archive = ZipArchive::new(fs::File::open(&path).map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string())?;
-        let value = verify_project(&mut archive)?;
-        Ok(BackupReport {
-            path,
-            file_count: value.files.len(),
-            total_bytes: value.files.values().map(|e| e.size).sum(),
-        })
+        validate_file(fs::File::open(&path).map_err(|e| e.to_string())?, path)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -486,22 +484,27 @@ fn restore(path: String, directory: String) -> Result<BackupReport, String> {
     let parent = PathBuf::from(directory)
         .canonicalize()
         .map_err(|e| e.to_string())?;
-    let mut archive = ZipArchive::new(fs::File::open(path).map_err(|e| e.to_string())?)
-        .map_err(|e| e.to_string())?;
-    let value = manifest(&mut archive)?;
     let id = storage::new_id();
     let stage = parent.join(format!(".novelforge-restore-{id}"));
     let output = parent.join(format!(
         "NovelForge-restored-{}-{id}",
         Utc::now().format("%Y%m%d")
     ));
-    fs::create_dir(&stage).map_err(|e| e.to_string())?;
+    restore_to(&path, &stage, &output)
+}
+fn restore_to(path: &str, stage: &Path, output: &Path) -> Result<BackupReport, String> {
+    let mut archive = open_archive(fs::File::open(path).map_err(|e| e.to_string())?)?;
+    let value = manifest(&mut archive)?;
+    fs::create_dir(stage).map_err(|e| e.to_string())?;
     let result = (|| {
-        extract_and_validate(&mut archive, &value, &stage)?;
-        if output.exists() {
-            return Err("恢复目标已存在".into());
+        extract_and_validate(&mut archive, &value, stage)?;
+        if output
+            .try_exists()
+            .map_err(|e| format!("无法检查恢复目标：{e}"))?
+        {
+            return Err("恢复目标已存在，请重新选择保存位置".into());
         }
-        fs::rename(&stage, &output).map_err(|e| e.to_string())?;
+        fs::rename(stage, output).map_err(|e| format!("无法完成项目恢复：{e}"))?;
         Ok(BackupReport {
             path: output.to_string_lossy().into_owned(),
             file_count: value.files.len(),
@@ -522,6 +525,284 @@ pub async fn restore_backup(path: String, directory: String) -> Result<BackupRep
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tauri::async_runtime::block_on;
+
+    pub(super) fn snapshot(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+        let mut entries = BTreeMap::new();
+        for item in fs::read_dir(root).unwrap() {
+            let path = item.unwrap().path();
+            if path.is_dir() {
+                entries.extend(snapshot(&path));
+                entries.insert(path, None);
+            } else {
+                entries.insert(path.clone(), Some(fs::read(path).unwrap()));
+            }
+        }
+        entries
+    }
+
+    #[test]
+    fn valid_hashes_cannot_make_a_newer_project_openable() {
+        let root = std::env::temp_dir().join(format!("nf-versions-{}", storage::new_id()));
+        let project = root.join("project");
+        let mut data = create_project(ProjectInput {
+            path: project.to_string_lossy().into(),
+            title: "版本检查".into(),
+            author: "".into(),
+            genre: "".into(),
+            description: "".into(),
+            target_words: 1,
+        })
+        .unwrap();
+        let chapter = data.nodes.iter().find(|n| n.kind == "chapter").unwrap();
+        let database = ".novelforge/database.sqlite";
+        let target = root.join("restore");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("keep.txt"), b"keep").unwrap();
+        let existing = snapshot(&target);
+        for (format, schema, code) in [(999, 1, "PROJECT_FORMAT:"), (1, 999, "SCHEMA_VERSION:")] {
+            data.project.format_version = format;
+            let db = Connection::open(project.join(database)).unwrap();
+            db.pragma_update(None, "user_version", schema).unwrap();
+            drop(db);
+            let package = root.join(format!("future-{format}-{schema}.nfbackup"));
+            let mut writer = ZipWriter::new(fs::File::create_new(&package).unwrap());
+            let mut files = BTreeMap::new();
+            for (name, bytes) in [
+                ("project.json", serde_json::to_vec(&data.project).unwrap()),
+                (database, fs::read(project.join(database)).unwrap()),
+                (
+                    chapter.file_path.as_str(),
+                    fs::read(project.join(&chapter.file_path)).unwrap(),
+                ),
+            ] {
+                writer
+                    .start_file(name, SimpleFileOptions::default())
+                    .unwrap();
+                let item = transfer(&mut bytes.as_slice(), &mut writer, MAX_BYTES).unwrap();
+                files.insert(name.to_owned(), item);
+            }
+            writer
+                .start_file(MANIFEST, SimpleFileOptions::default())
+                .unwrap();
+            serde_json::to_writer(
+                &mut writer,
+                &Manifest {
+                    format: 1,
+                    created_at: storage::now(),
+                    files,
+                    directories: vec![],
+                },
+            )
+            .unwrap();
+            writer.finish().unwrap();
+            let path = package.to_string_lossy().into_owned();
+            for error in [
+                block_on(validate_backup(path.clone())).err().unwrap(),
+                block_on(restore_backup(path, target.to_string_lossy().into()))
+                    .err()
+                    .unwrap(),
+            ] {
+                assert!(error.starts_with(code), "{error}");
+            }
+            assert_eq!(snapshot(&target), existing);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn failed_creation_keeps_other_writers_files() {
+        let root = std::env::temp_dir().join(format!("nf-collision-{}", storage::new_id()));
+        let project = root.join("project");
+        let path = project.to_string_lossy().into_owned();
+        create_project(ProjectInput {
+            path: path.clone(),
+            title: "备份目标冲突".into(),
+            author: "".into(),
+            genre: "".into(),
+            description: "".into(),
+            target_words: 1,
+        })
+        .unwrap();
+        let (project, db) = project_connection(&path).unwrap();
+        let output = root.join("occupied.nfbackup");
+        let temp = root.join(".novelforge-db-occupied.tmp");
+        for occupied in [&output, &temp] {
+            fs::write(occupied, b"other writer").unwrap();
+            assert!(create_at(&project, &db, &output, &temp).is_err());
+            assert!(
+                occupied.is_file(),
+                "collision removed {}",
+                occupied.display()
+            );
+            assert_eq!(fs::read(occupied).unwrap(), b"other writer");
+            assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+            fs::remove_file(occupied).unwrap();
+        }
+        drop(db);
+        guard::release_project(path).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn backup_commands_restore_saved_content_and_leave_failed_targets_intact() {
+        let root = std::env::temp_dir().join(format!("nf-roundtrip-{}", storage::new_id()));
+        let project = root.join("project");
+        let path = project.to_string_lossy().into_owned();
+        let target = root.join("restore");
+        fs::create_dir_all(&target).unwrap();
+        let data = create_project(ProjectInput {
+            path: path.clone(),
+            title: "合成项目".into(),
+            author: "测试".into(),
+            genre: "".into(),
+            description: "".into(),
+            target_words: 1000,
+        })
+        .unwrap();
+        let chapter = data
+            .nodes
+            .iter()
+            .find(|node| node.kind == "chapter")
+            .unwrap();
+        let body = "第一章\n\n合成正文，保留换行。\n";
+        guard::save_document_checked(
+            SaveDocumentInput {
+                project_path: path.clone(),
+                node_id: chapter.id.clone(),
+                content: body.into(),
+                reason: "备份前保存".into(),
+            },
+            project::STARTER_BODY.into(),
+        )
+        .unwrap();
+        upsert_entity(EntityInput {
+            project_path: path.clone(),
+            id: None,
+            kind: "world".into(),
+            title: "群岛".into(),
+            content: serde_json::json!({"summary": "北岛终年有雾", "notes":"灯塔"}),
+            tags: vec!["海域".into()],
+        })
+        .unwrap();
+        let source = root.join("海图.bin");
+        let bytes = [0, 255, 13, 10, 128, 0, 42];
+        fs::write(&source, bytes).unwrap();
+        let expected = import_attachment(crate::models::AttachmentInput {
+            project_path: path.clone(),
+            source_path: source.to_string_lossy().into(),
+            description: "航线原图".into(),
+        })
+        .unwrap();
+        guard::release_project(path.clone()).unwrap();
+        let before = snapshot(&project);
+        let backup = block_on(backup_project(path.clone(), root.to_string_lossy().into())).unwrap();
+        guard::release_project(path).unwrap();
+        let report = block_on(validate_backup(backup.path.clone())).unwrap();
+        assert_eq!(report.file_count, backup.file_count);
+        assert_eq!(report.total_bytes, backup.total_bytes);
+        let intact = fs::read(&backup.path).unwrap();
+        let truncated = root.join("truncated.nfbackup");
+        fs::write(&truncated, &intact[..intact.len() / 2]).unwrap();
+        let damaged = truncated.to_string_lossy().into_owned();
+        fs::write(target.join("keep.txt"), b"existing content").unwrap();
+        let existing = snapshot(&target);
+        for error in [
+            block_on(validate_backup(damaged.clone())).err().unwrap(),
+            block_on(restore_backup(damaged, target.to_string_lossy().into()))
+                .err()
+                .unwrap(),
+        ] {
+            assert!(error.contains("备份包损坏或格式无效"), "{error}");
+            eprintln!("{error}");
+        }
+        assert_eq!(snapshot(&target), existing);
+        assert!(snapshot(&project) == before);
+
+        // The picker selects a parent. Force a collision at the actual generated child.
+        let stage = root.join("staging");
+        let error = restore_to(&backup.path, &stage, &target).err().unwrap();
+        assert!(error.contains("恢复目标已存在"), "{error}");
+        eprintln!("{error}");
+        assert!(!stage.exists());
+        assert_eq!(snapshot(&target), existing);
+        assert!(snapshot(&project) == before);
+
+        let empty = root.join("empty");
+        fs::create_dir(&empty).unwrap();
+        // The output itself must be new, even if an existing directory is empty.
+        let error = restore_to(&backup.path, &stage, &empty).err().unwrap();
+        assert!(error.contains("恢复目标已存在"), "{error}");
+        assert!(!stage.exists());
+        assert!(snapshot(&empty).is_empty());
+        for parent in [&empty, &target] {
+            let restored = block_on(restore_backup(
+                backup.path.clone(),
+                parent.to_string_lossy().into(),
+            ))
+            .unwrap();
+            let output = Path::new(&restored.path);
+            assert_eq!(output.parent().unwrap(), parent.canonicalize().unwrap());
+            assert!(output
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("NovelForge-restored-"));
+            assert_eq!(
+                fs::read(target.join("keep.txt")).unwrap(),
+                b"existing content"
+            );
+            assert_eq!(restored.file_count, report.file_count);
+            assert_eq!(restored.total_bytes, report.total_bytes);
+            for entry in &expected.entities {
+                assert_eq!(
+                    fs::read(output.join(&entry.file_path)).unwrap(),
+                    fs::read(project.join(&entry.file_path)).unwrap()
+                );
+                if entry.kind == "attachment" {
+                    assert_eq!(fs::read(output.join(&entry.file_path)).unwrap(), bytes);
+                    let mirror =
+                        format!("{}{}", entry.file_path, entities::ATTACHMENT_MIRROR_SUFFIX);
+                    assert_eq!(
+                        fs::read(output.join(&mirror)).unwrap(),
+                        fs::read(project.join(mirror)).unwrap()
+                    );
+                }
+            }
+            let actual = open_project(restored.path.clone()).unwrap();
+            assert_eq!(actual.project.id, data.project.id);
+            assert_eq!(actual.entities.len(), 2);
+            assert_eq!(
+                serde_json::to_value(&actual.entities).unwrap(),
+                serde_json::to_value(&expected.entities).unwrap()
+            );
+            let action = crate::models::NodeActionInput {
+                project_path: restored.path.clone(),
+                node_id: chapter.id.clone(),
+            };
+            assert_eq!(get_document(action.clone()).unwrap().content, body);
+            assert!(!list_history(action).unwrap().is_empty());
+            eprintln!(
+                "reopened={} chapter, history, world and attachment matched",
+                restored.path
+            );
+            guard::release_project(restored.path).unwrap();
+            assert!(snapshot(&project) == before);
+            assert_eq!(fs::read(&backup.path).unwrap(), intact);
+        }
+        assert_eq!(fs::read_dir(&empty).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(&target).unwrap().count(), 2);
+        if std::env::var_os("NOVELFORGE_KEEP_FIXTURES").is_some() {
+            eprintln!(
+                "fixture={} files={} bytes={}",
+                root.display(),
+                report.file_count,
+                report.total_bytes
+            );
+        } else {
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
 
     #[test]
     fn backup_rejects_missing_history_and_deleted_descendants() {
@@ -707,6 +988,9 @@ mod tests {
         .unwrap();
         fs::write(project.join("attachments/test.bin"), [0, 255, 1, 128]).unwrap();
         fs::create_dir(project.join("attachments/empty-folder")).unwrap();
+        let cache = ".novelforge/cache/nested";
+        fs::create_dir(project.join(cache)).unwrap();
+        fs::write(project.join(cache).join("excluded.bin"), b"cache").unwrap();
         let backup = create(
             project.to_string_lossy().into_owned(),
             parent.to_string_lossy().into_owned(),
@@ -715,6 +999,8 @@ mod tests {
         let restored = restore(backup.path.clone(), parent.to_string_lossy().into_owned()).unwrap();
         let restored = PathBuf::from(restored.path);
         assert!(restored.join("attachments/empty-folder").is_dir());
+        assert!(restored.join(cache).is_dir());
+        assert_eq!(fs::read_dir(restored.join(cache)).unwrap().count(), 0);
         assert_eq!(
             fs::read(restored.join("attachments/test.bin")).unwrap(),
             [0, 255, 1, 128]

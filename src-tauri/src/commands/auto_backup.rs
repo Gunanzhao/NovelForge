@@ -1,7 +1,7 @@
 use super::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::io::Read;
+use std::io::{Read, Seek};
 use std::sync::Mutex;
 static BACKUPS: Mutex<()> = Mutex::new(());
 const STATE: &str = ".novelforge/auto-backup.json";
@@ -178,7 +178,9 @@ pub fn configure_auto_backup(input: Configure) -> Result<Status, String> {
     Ok(status(state, "自动备份设置已保存"))
 }
 fn digest(path: &Path) -> Result<String, String> {
-    let mut file = fs::File::open(path).map_err(|e| e.to_string())?;
+    digest_file(&mut fs::File::open(path).map_err(|e| e.to_string())?)
+}
+fn digest_file(file: &mut fs::File) -> Result<String, String> {
     let mut hash = Sha256::new();
     let mut bytes = [0; 65536];
     loop {
@@ -189,6 +191,31 @@ fn digest(path: &Path) -> Result<String, String> {
         hash.update(&bytes[..n]);
     }
     Ok(format!("{:x}", hash.finalize()))
+}
+// Only the most recent successful archive is associated with last_fingerprint.
+fn verify_latest(state: &Settings, directory: &Path) -> Result<(), String> {
+    let archive = state.archives.last().ok_or("缺少备份记录")?;
+    let path = Path::new(&archive.path);
+    if state.last_success.as_ref() != Some(&archive.created_at)
+        || path.parent() != Some(directory)
+        || path.extension().and_then(|s| s.to_str()) != Some("nfbackup")
+    {
+        return Err("最近备份记录与当前目录或成功时间不符".into());
+    }
+    let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if !meta.is_file()
+        || meta.len() != archive.bytes
+        || path.canonicalize().map_err(|e| e.to_string())?.parent() != Some(directory)
+    {
+        return Err("最近备份文件已变化或路径无效".into());
+    }
+    let mut file = fs::File::open(path).map_err(|e| e.to_string())?;
+    if digest_file(&mut file)? != archive.sha256 {
+        return Err("最近备份摘要不匹配".into());
+    }
+    file.rewind().map_err(|e| e.to_string())?;
+    backup::validate_file(file, archive.path.clone())?;
+    Ok(())
 }
 fn fingerprint(root: &Path) -> Result<String, String> {
     fn collect(root: &Path, dir: &Path, entries: &mut Vec<(String, String)>) -> Result<(), String> {
@@ -252,11 +279,15 @@ fn run(input: Run) -> Result<Status, String> {
         return Ok(status(state, "今日自动备份已完成"));
     }
     state.last_attempt = Some(storage::now());
+    let mut replacing = false;
     let result = (|| -> Result<Option<Archive>, String> {
         let directory = destination(&root, &state.directory)?;
         let hash = fingerprint(&root)?;
         if state.last_fingerprint.as_ref() == Some(&hash) {
-            return Ok(None);
+            if verify_latest(&state, &directory).is_ok() {
+                return Ok(None);
+            }
+            replacing = true;
         }
         let report = backup::create(input.project_path, directory.to_string_lossy().into_owned())?;
         let path = PathBuf::from(&report.path);
@@ -275,13 +306,22 @@ fn run(input: Run) -> Result<Status, String> {
             state.last_success = Some(archive.created_at.clone());
             state.last_error = None;
             state.archives.push(archive);
-            "独立备份已创建并通过完整校验".to_string()
+            if replacing {
+                "最近备份不可用，已重新创建独立备份并通过完整校验".into()
+            } else {
+                "独立备份已创建并通过完整校验".into()
+            }
         }
         Ok(None) => {
             state.last_error = None;
-            "项目内容未变化，无需重复备份".into()
+            "项目内容未变化，最近备份已通过完整校验，无需重复备份".into()
         }
         Err(error) => {
+            let error = if replacing {
+                format!("最近备份不可用，重新创建失败：{error}")
+            } else {
+                error
+            };
             state.last_error = Some(error.clone());
             format!("自动备份失败：{error}")
         }
@@ -379,10 +419,10 @@ mod tests {
             .unwrap()
         }
         fn run(&self, manual: bool) -> Status {
-            run(Run {
+            tauri::async_runtime::block_on(run_auto_backup(Run {
                 project_path: self.path.clone(),
                 manual,
-            })
+            }))
             .unwrap()
         }
         fn change(&self, title: &str) {
@@ -400,10 +440,174 @@ mod tests {
     impl Drop for Fixture {
         fn drop(&mut self) {
             let _ = guard::release_project(self.path.clone());
+            if std::env::var_os("NOVELFORGE_KEEP_FIXTURES").is_some() {
+                eprintln!(
+                    "project={} backups={}",
+                    self.root.display(),
+                    self.destination.display()
+                );
+                return;
+            }
             let _ = fs::remove_dir_all(&self.root);
             let _ = fs::remove_dir_all(&self.destination);
         }
     }
+    #[test]
+    fn manual_check_replaces_a_moved_daily_backup() {
+        let f = Fixture::new();
+        f.configure("daily", 2);
+        let first = f.run(false);
+        assert!(first.settings.last_error.is_none(), "{first:?}");
+        let archive = &first.settings.archives[0];
+        let moved = f.root.with_extension("moved");
+        fs::create_dir(&moved).unwrap();
+        let saved = moved.join("first.nfbackup");
+        fs::rename(&archive.path, &saved).unwrap();
+        assert_eq!(
+            fingerprint(&f.root).unwrap(),
+            first.settings.last_fingerprint.unwrap()
+        );
+        assert_eq!(f.run(false).message, "今日自动备份已完成");
+        let checked = f.run(true);
+        assert!(checked.settings.last_error.is_none(), "{checked:?}");
+        let replacement = checked.settings.archives.last().unwrap();
+        assert_ne!(replacement.id, archive.id, "{checked:?}");
+        assert_eq!(
+            Path::new(&replacement.path).parent().unwrap(),
+            f.destination.canonicalize().unwrap()
+        );
+        tauri::async_runtime::block_on(backup::validate_backup(replacement.path.clone())).unwrap();
+        assert_eq!(digest(&saved).unwrap(), archive.sha256);
+        assert!(f.run(true).message.contains("未变化"));
+        if std::env::var_os("NOVELFORGE_KEEP_FIXTURES").is_none() {
+            fs::remove_file(saved).unwrap();
+            fs::remove_dir(moved).unwrap();
+        }
+    }
+    #[test]
+    fn damaged_latest_archive_cannot_be_replaced_by_an_older_snapshot_for_deduplication() {
+        let f = Fixture::new();
+        f.configure("session", 3);
+        let old = f.run(false).settings.archives[0].clone();
+        f.change("第二版");
+        let current = f.run(false).settings.archives[1].clone();
+        let saved = f.destination.join("intact.nfbackup");
+        fs::rename(&current.path, &saved).unwrap();
+        let mut bytes = fs::read(&saved).unwrap();
+        bytes.truncate(bytes.len() / 2);
+        fs::write(&current.path, &bytes).unwrap();
+        let result = f.run(false);
+        assert!(result.settings.last_error.is_none(), "{result:?}");
+        assert!(result.message.contains("重新创建"));
+        let new = result.settings.archives.last().unwrap();
+        assert_ne!(new.id, current.id);
+        tauri::async_runtime::block_on(backup::validate_backup(new.path.clone())).unwrap();
+        assert_eq!(fs::read(&current.path).unwrap(), bytes);
+        assert_eq!(digest(&saved).unwrap(), current.sha256);
+        assert_eq!(digest(Path::new(&old.path)).unwrap(), old.sha256);
+    }
+
+    #[test]
+    fn manual_check_requires_both_registered_digest_and_full_validation() {
+        let f = Fixture::new();
+        f.configure("session", 3);
+        let mut state = f.run(false).settings;
+        // Even a valid package of the expected size must match the registered digest.
+        state.archives[0].sha256.clear();
+        write(&f.root, &state).unwrap();
+        let mut state = f.run(true).settings;
+        assert_eq!(state.archives.len(), 2);
+        // Matching size and digest alone cannot establish that a file is restorable.
+        let latest = state.archives.last_mut().unwrap();
+        let damaged = f.destination.join("truncated.nfbackup");
+        let bytes = fs::read(&latest.path).unwrap();
+        fs::write(&damaged, &bytes[..bytes.len() / 2]).unwrap();
+        latest.path = damaged
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        latest.bytes = fs::metadata(&damaged).unwrap().len();
+        latest.sha256 = digest(&damaged).unwrap();
+        write(&f.root, &state).unwrap();
+        let checked = f.run(true);
+        assert!(checked.settings.last_error.is_none(), "{checked:?}");
+        assert_eq!(checked.settings.archives.len(), 3);
+        assert!(checked.message.contains("重新创建"));
+    }
+
+    #[test]
+    fn manual_check_reports_a_failed_rebuild_when_the_only_archive_is_gone() {
+        let f = Fixture::new();
+        f.configure("daily", 2);
+        // A volume is a directory. An empty volume without a Markdown mirror
+        // can disappear without changing the file fingerprint.
+        let data = create_node(NodeInput {
+            project_path: f.path.clone(),
+            kind: "volume".into(),
+            title: "空卷".into(),
+            parent_id: None,
+        })
+        .unwrap();
+        let volume = data.nodes.iter().find(|n| n.title == "空卷").unwrap();
+        let dir = f.root.join(&volume.file_path);
+        fs::remove_file(dir.join(".novelforge.md")).unwrap();
+        let first = f.run(false).settings;
+        assert_eq!(first.archives.len(), 1);
+        fs::remove_file(&first.archives[0].path).unwrap();
+        fs::remove_dir(&dir).unwrap();
+        assert_eq!(Some(fingerprint(&f.root).unwrap()), first.last_fingerprint);
+
+        let failed = f.run(true);
+        let persisted = auto_backup_status(f.path.clone()).unwrap().settings;
+        let error = persisted.last_error.as_deref().unwrap();
+        assert_eq!(failed.settings.last_error, persisted.last_error);
+        assert!(failed.message.contains(error));
+        assert!(error.contains("备份缺失正文：空卷"), "{error}");
+        assert!(
+            error.contains("最近备份不可用") && error.contains("重新创建失败"),
+            "{error}"
+        );
+        assert_eq!(persisted.last_success, first.last_success);
+        assert_eq!(persisted.last_fingerprint, first.last_fingerprint);
+        assert_eq!(persisted.archives.len(), 1);
+        assert_eq!(persisted.archives[0].id, first.archives[0].id);
+        let daily = f.run(false);
+        assert_eq!(daily.message, "今日自动备份已完成");
+        assert_eq!(daily.settings.last_error, persisted.last_error);
+        assert_eq!(fs::read_dir(&f.destination).unwrap().count(), 0);
+        assert!(!dir.exists());
+
+        fs::create_dir(dir).unwrap();
+        let retry = f.run(true);
+        assert!(retry.settings.last_error.is_none(), "{retry:?}");
+        assert_eq!(retry.settings.archives.len(), 2);
+        assert!(retry.message.contains("重新创建"));
+        tauri::async_runtime::block_on(backup::validate_backup(
+            retry.settings.archives[1].path.clone(),
+        ))
+        .unwrap();
+    }
+
+    #[test]
+    fn failed_creation_reports_the_error_and_preserves_the_last_success() {
+        let f = Fixture::new();
+        f.configure("daily", 2);
+        let first = f.run(false).settings;
+        let chapter = f.root.join("manuscript/volume_001/chapter_001.md");
+        fs::rename(&chapter, chapter.with_extension("saved")).unwrap();
+        let checked = f.run(true);
+        assert!(checked.message.contains("自动备份失败"));
+        let persisted = auto_backup_status(f.path.clone()).unwrap().settings;
+        assert_eq!(persisted.last_error, checked.settings.last_error);
+        assert!(persisted.last_error.unwrap().contains("备份缺失正文"));
+        assert_eq!(persisted.last_success, first.last_success);
+        assert_eq!(persisted.last_fingerprint, first.last_fingerprint);
+        assert_eq!(persisted.archives.len(), 1);
+        tauri::async_runtime::block_on(backup::validate_backup(first.archives[0].path.clone()))
+            .unwrap();
+    }
+
     #[test]
     fn unchanged_project_skips_backup_and_restored_project_does_not_inherit_machine_settings() {
         let f = Fixture::new();
